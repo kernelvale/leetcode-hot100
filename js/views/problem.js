@@ -1,6 +1,6 @@
 // 做题页：题面/题解 + 编辑器 + 判题结果
 
-import { judge, runCustom, isPythonReady, checkPythonSyntax, getLocalCppStatus } from '../judge.js';
+import { judge, runCustom, isPythonReady, checkPythonSyntax, getLocalCppStatus } from '../judge.js?v=local-cpp';
 import { compareAcmOutput } from '../compare.js';
 import { createEditor } from '../editor.js';
 import { registerDraftProvider } from '../assistant.js';

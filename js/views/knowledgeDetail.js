@@ -3,7 +3,7 @@
 import { articles } from '../../knowledge/index.js';
 import { md } from '../md.js';
 import { mountDirectory } from '../directory.js';
-import { runSnippet } from '../judge.js';
+import { runSnippet } from '../judge.js?v=local-cpp';
 import { createEditor } from '../editor.js';
 import {
   clearDraft,
