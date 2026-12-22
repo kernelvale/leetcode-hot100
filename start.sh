@@ -22,7 +22,7 @@ if command -v node >/dev/null 2>&1 && ! lsof -nP -i :8966 >/dev/null 2>&1; then
 fi
 
 if command -v python3 >/dev/null 2>&1; then
-  CMD=(python3 -m http.server "$PORT" --bind 127.0.0.1)
+  CMD=(python3 tools/serve.py "$PORT")
 elif command -v node >/dev/null 2>&1; then
   CMD=(node tools/serve.js "$PORT")
 else

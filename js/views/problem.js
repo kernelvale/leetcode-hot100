@@ -1,6 +1,6 @@
 // 做题页：题面/题解 + 编辑器 + 判题结果
 
-import { judge, runCustom, isPythonReady, checkPythonSyntax } from '../judge.js';
+import { judge, runCustom, isPythonReady, checkPythonSyntax, getLocalCppStatus } from '../judge.js';
 import { compareAcmOutput } from '../compare.js';
 import { createEditor } from '../editor.js';
 import { registerDraftProvider } from '../assistant.js';
@@ -243,19 +243,30 @@ export function renderProblem(container, problem) {
 
   function updateHint() {
     const hint = $('#editor-hint');
+    let baseText;
     if (state.mode === 'core') {
-      hint.textContent = problem.design
+      baseText = problem.design
         ? `实现类 ${problem.className}，判题器会按操作序列调用并比对每步返回值`
         : `实现函数 ${problem.functionName}，判题器会自动调用并比对返回值`;
     } else if (state.lang === 'javascript') {
-      hint.textContent = '从 input 变量读取全部输入（字符串），用 console.log 输出答案';
+      baseText = '从 input 变量读取全部输入（字符串），用 console.log 输出答案';
     } else if (state.lang === 'cpp') {
-      hint.textContent = '用 cin 读取输入，用 cout 输出答案（C++ 判题需联网，走远程编译）';
+      baseText = '用 cin 读取输入，用 cout 输出答案';
     } else {
-      hint.textContent = '用 input() 或 sys.stdin 读取输入，并用 print 输出答案';
+      baseText = '用 input() 或 sys.stdin 读取输入，并用 print 输出答案';
     }
     if (state.lang === 'python' && !isPythonReady()) {
-      hint.textContent += ' · 运行一次后开启实时语法检查';
+      baseText += ' · 运行一次后开启实时语法检查';
+    }
+    hint.textContent = baseText;
+    if (state.lang === 'cpp') {
+      const modeAtCall = state.mode;
+      getLocalCppStatus().then((status) => {
+        if (disposed || state.lang !== 'cpp' || state.mode !== modeAtCall) return;
+        hint.textContent = status.available
+          ? `${baseText} · 本地 ${status.compiler} 极速编译`
+          : `${baseText} · 远程编译（安装 g++/clang++ 可启用本地极速编译）`;
+      });
     }
   }
 
@@ -353,7 +364,14 @@ export function renderProblem(container, problem) {
         input,
         onStatus: (stage) => {
           if (!validRoute(token, customToken)) return;
-          status.textContent = stage === 'loading' ? '正在加载 Python 环境…' : stage === 'compiling' ? '正在远程编译运行 C++…' : '运行中…';
+          status.textContent =
+            stage === 'loading'
+              ? '正在加载 Python 环境…'
+              : stage === 'compiling-local'
+                ? '正在本地编译运行 C++…'
+                : stage === 'compiling'
+                  ? '正在远程编译运行 C++…'
+                  : '运行中…';
         },
       });
       if (!validRoute(token, customToken)) return;
@@ -830,7 +848,14 @@ export function renderProblem(container, problem) {
         lang: snapshot.lang,
         onStatus: (stage) => {
           if (!validRoute(token, runToken)) return;
-          runStatus.textContent = stage === 'loading' ? '正在加载 Python 环境（首次约需几秒）…' : stage === 'compiling' ? '正在远程编译运行 C++（需联网）…' : '运行中…';
+          runStatus.textContent =
+            stage === 'loading'
+              ? '正在加载 Python 环境（首次约需几秒）…'
+              : stage === 'compiling-local'
+                ? '正在本地编译运行 C++…'
+                : stage === 'compiling'
+                  ? '正在远程编译运行 C++（需联网）…'
+                  : '运行中…';
         },
       });
       if (!validRoute(token, runToken)) return;
