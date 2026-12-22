@@ -1,7 +1,7 @@
 // 判题引擎：
 // - JavaScript：每次运行在独立 Web Worker 中执行（超时直接 terminate）
 // - Python：常驻 Pyodide Web Worker（浏览器内跑 CPython），超时则销毁重建
-// - C++：远程编译执行（Judge0 公共实例，失败回退 Wandbox），需联网
+// - C++：优先使用本地 g++/clang++ 编译执行（需通过本地启动脚本运行）；无本地编译器时自动回退远程服务（Judge0 / Wandbox）
 // - 核心代码模式：调用用户函数，结构化比对返回值
 // - ACM 模式：喂 stdin、捕获 stdout，按文本比对
 
@@ -769,13 +769,77 @@ function runPythonJob(payload, onStatus) {
   });
 }
 
-// ---------- C++ 运行（远程编译服务，需联网） ----------
+// ---------- C++ 运行（本地编译器优先，自动回退远程编译服务） ----------
 
 const JUDGE0_URL = 'https://ce.judge0.com/submissions?base64_encoded=true&wait=true';
 const JUDGE0_CPP_LANG_ID = 105; // C++ (GCC 14.1.0)
 const WANDBOX_URL = 'https://wandbox.org/api/compile.json';
-const CPP_NET_TIMEOUT = 60000;
-const CPP_OFFLINE_MSG = 'C++ 判题需要联网访问远程编译服务，请检查网络后重试（JavaScript / Python 不受影响）';
+const CPP_LOCAL_STATUS_TIMEOUT = 1500;
+const CPP_LOCAL_RUN_TIMEOUT = 60000;
+const CPP_JUDGE0_TIMEOUT = 15000;
+const CPP_WANDBOX_TIMEOUT = 25000;
+const CPP_REMOTE_ACM_CONCURRENCY = 3;
+const CPP_OFFLINE_MSG = 'C++ 远程判题需要联网（或在本机安装 g++/clang++ 后使用本地极速判题）；JavaScript / Python 不受影响';
+
+let localCppStatusPromise = null;
+
+export function getLocalCppStatus({ refresh = false } = {}) {
+  if (!refresh && localCppStatusPromise) return localCppStatusPromise;
+  localCppStatusPromise = (async () => {
+    if (typeof fetch !== 'function' || typeof location === 'undefined') {
+      return { available: false, compiler: null };
+    }
+    const host = location.hostname;
+    if (host !== '127.0.0.1' && host !== 'localhost') {
+      return { available: false, compiler: null };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), CPP_LOCAL_STATUS_TIMEOUT);
+    try {
+      const resp = await fetch('/api/cpp/status', { signal: controller.signal, cache: 'no-store' });
+      if (!resp.ok) return { available: false, compiler: null };
+      const data = await resp.json();
+      if (data && data.available) {
+        return { available: true, compiler: data.compiler || 'g++' };
+      }
+      return { available: false, compiler: null };
+    } catch {
+      return { available: false, compiler: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+  return localCppStatusPromise;
+}
+
+// 本地单次编译 + 批量运行多组 stdin；服务不可用时返回 null 供调用方回退远程
+async function cppLocalBatch(source, inputs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CPP_LOCAL_RUN_TIMEOUT);
+  try {
+    const resp = await fetch('/api/cpp/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source, inputs }),
+      signal: controller.signal,
+    });
+    if (resp.status === 404 || resp.status === 503) {
+      localCppStatusPromise = Promise.resolve({ available: false, compiler: null });
+      return null;
+    }
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (data && data.unavailable) {
+      localCppStatusPromise = Promise.resolve({ available: false, compiler: null });
+      return null;
+    }
+    return data;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function b64FromText(text) {
   const bytes = new TextEncoder().encode(text);
@@ -797,7 +861,7 @@ function textFromB64(b64) {
 // 规范化结果：{ ok, stdout, stderr } / { compileError } / { timeout } / { runtimeError, stdout, stderr }
 async function cppJudge0(source, stdin) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), CPP_NET_TIMEOUT);
+  const timer = setTimeout(() => controller.abort(), CPP_JUDGE0_TIMEOUT);
   try {
     const resp = await fetch(JUDGE0_URL, {
       method: 'POST',
@@ -831,7 +895,7 @@ async function cppJudge0(source, stdin) {
 
 async function cppWandbox(source, stdin) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), CPP_NET_TIMEOUT);
+  const timer = setTimeout(() => controller.abort(), CPP_WANDBOX_TIMEOUT);
   try {
     const resp = await fetch(WANDBOX_URL, {
       method: 'POST',
@@ -851,7 +915,7 @@ async function cppWandbox(source, stdin) {
   }
 }
 
-// Judge0 优先，网络失败回退 Wandbox；两者都不可达返回离线提示
+// Judge0 优先，网络失败或超时回退 Wandbox；两者都不可达返回离线提示
 async function cppRemote(source, stdin) {
   try {
     return await cppJudge0(source, stdin);
@@ -864,7 +928,7 @@ async function cppRemote(source, stdin) {
   }
 }
 
-// 从 g++ 报错文本中提取用户代码行号（harness 用 #line 1 "solution" 标注过用户代码段）
+// 从 g++ / clang++ 报错文本中提取用户代码行号（harness 用 #line 1 "solution" 标注过用户代码段）
 function cppErrorInfo(compileError) {
   const text = String(compileError);
   const m = text.match(/solution:(\d+)/);
@@ -875,10 +939,23 @@ function cppErrorInfo(compileError) {
   return { message: kept.length ? kept.join('\n') : lines.slice(-8).join('\n'), line };
 }
 
+async function cppRunSingle(source, stdin, onStatus) {
+  const local = await getLocalCppStatus();
+  if (local.available) {
+    onStatus?.('compiling-local');
+    const res = await cppLocalBatch(source, [stdin || '']);
+    if (res) {
+      if (res.compileError) return { compileError: res.compileError };
+      if (Array.isArray(res.runs) && res.runs.length > 0) return res.runs[0];
+    }
+  }
+  onStatus?.('compiling');
+  return cppRemote(source, stdin || '');
+}
+
 // core/design：一次编译运行全部用例，解析 sentinel 行还原 per-test 结果
 async function runCppCore(problem, code, onStatus) {
-  onStatus?.('compiling');
-  const r = await cppRemote(cppCoreSource(problem, code), '');
+  const r = await cppRunSingle(cppCoreSource(problem, code), '', onStatus);
   if (r.compileError) {
     const info = cppErrorInfo(r.compileError);
     return { compileError: info.message, errorLine: info.line };
@@ -896,26 +973,53 @@ async function runCppCore(problem, code, onStatus) {
   return { results };
 }
 
-// ACM：每个用例一次远程编译运行（stdin 只能整份喂入）
+function normalizeAcmRun(r) {
+  if (r.timeout) return { ok: false, stdout: r.stdout || '', error: '执行超时（疑似死循环）' };
+  if (r.runtimeError) return { ok: false, stdout: r.stdout || '', error: r.runtimeError };
+  return { ok: true, stdout: r.stdout || '' };
+}
+
+// ACM：本地模式一次编译跑完全部用例；远程回退模式并发执行（限制并发数）
 async function runCppAcm(problem, code, onStatus) {
-  const results = [];
   const tests = problem.acmTests || [];
-  for (const t of tests) {
-    onStatus?.('compiling');
-    const r = await cppRemote(cppAcmSource(code), t.input || '');
-    if (r.compileError) {
-      const info = cppErrorInfo(r.compileError);
-      return { compileError: info.message, errorLine: info.line };
+  const source = cppAcmSource(code);
+  const local = await getLocalCppStatus();
+  if (local.available) {
+    onStatus?.('compiling-local');
+    const res = await cppLocalBatch(
+      source,
+      tests.map((t) => t.input || '')
+    );
+    if (res) {
+      if (res.compileError) {
+        const info = cppErrorInfo(res.compileError);
+        return { compileError: info.message, errorLine: info.line };
+      }
+      if (Array.isArray(res.runs) && res.runs.length === tests.length) {
+        return { results: res.runs.map(normalizeAcmRun) };
+      }
     }
-    if (r.timeout) {
-      results.push({ ok: false, stdout: r.stdout || '', error: '执行超时（疑似死循环）' });
-      continue;
+  }
+
+  onStatus?.('compiling');
+  const results = new Array(tests.length);
+  let nextIdx = 0;
+  let compileError = null;
+  const workers = Array.from({ length: Math.min(CPP_REMOTE_ACM_CONCURRENCY, tests.length) }, async () => {
+    while (nextIdx < tests.length && !compileError) {
+      const idx = nextIdx++;
+      const r = await cppRemote(source, tests[idx].input || '');
+      if (r.compileError) {
+        compileError = r.compileError;
+        return;
+      }
+      results[idx] = normalizeAcmRun(r);
     }
-    if (r.runtimeError) {
-      results.push({ ok: false, stdout: r.stdout || '', error: r.runtimeError });
-      continue;
-    }
-    results.push({ ok: true, stdout: r.stdout || '' });
+  });
+  await Promise.all(workers);
+  if (compileError) {
+    const info = cppErrorInfo(compileError);
+    return { compileError: info.message, errorLine: info.line };
   }
   return { results };
 }
@@ -1046,8 +1150,7 @@ export async function runSnippet(code, lang, onStatus) {
       onStatus
     );
   } else if (lang === 'cpp') {
-    onStatus?.('compiling');
-    const r = await cppRemote(cppAcmSource(code), '');
+    const r = await cppRunSingle(cppAcmSource(code), '', onStatus);
     if (r.compileError) return { ok: false, stdout: '', error: cppErrorInfo(r.compileError).message };
     if (r.timeout) return { ok: false, stdout: '', error: '执行超时（疑似死循环）' };
     if (r.runtimeError) return { ok: false, stdout: r.stdout || '', error: r.runtimeError };

@@ -22,13 +22,13 @@ exit /b 1
 :PYTHON
 echo 启动：http://127.0.0.1:%PORT% （关闭本窗口即停止）
 start "" cmd /c "timeout /t 1 >nul & start http://127.0.0.1:%PORT%/"
-python -m http.server %PORT% --bind 127.0.0.1
+python tools\serve.py %PORT%
 goto END
 
 :PYLAUNCHER
 echo 启动：http://127.0.0.1:%PORT% （关闭本窗口即停止）
 start "" cmd /c "timeout /t 1 >nul & start http://127.0.0.1:%PORT%/"
-py -m http.server %PORT% --bind 127.0.0.1
+py tools\serve.py %PORT%
 goto END
 
 :NODE
